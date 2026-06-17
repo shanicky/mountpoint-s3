@@ -225,6 +225,7 @@ where
             SuperblockConfig {
                 cache_config: filesystem_config.cache_config.clone(),
                 s3_personality: filesystem_config.s3_personality,
+                redis_meta: None,
             },
         ),
         filesystem_config,

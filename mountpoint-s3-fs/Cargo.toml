@@ -37,6 +37,7 @@ mime_guess = "2.0.5"
 nix = { version = "0.31.2", default-features = false, features = ["fs", "process", "signal", "user"] }
 rand = "0.10.1"
 regex = "1.12.3"
+redis = { version = "1.2.3", default-features = false, features = ["tokio-comp", "connection-manager"] }
 rusqlite = { version = "0.39.0", features = ["bundled", "fallible_uint"], optional = true }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
@@ -48,6 +49,7 @@ syslog = "7.0.0"
 tempfile = "3.27.0"
 thiserror = "2.0.18"
 time = { version = "0.3.47", features = ["macros", "formatting", "serde-well-known"] }
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "time"] }
 tracing = { version = "0.1.44", features = ["log"] }
 tracing-log = "0.2.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

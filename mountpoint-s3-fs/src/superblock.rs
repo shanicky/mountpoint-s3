@@ -60,6 +60,9 @@ use negative_cache::NegativeCache;
 mod readdir;
 pub use readdir::ReaddirHandle;
 use readdir::{DirHandle, DirectoryEntryReaddir};
+mod redis_meta;
+pub use redis_meta::RedisMetaConfig;
+use redis_meta::{RedisMeta, RemoteMeta};
 
 /// Superblock is the root object of the file system
 #[derive(Debug)]
@@ -115,6 +118,7 @@ struct SuperblockInner<OC: ObjectClient + Send + Sync> {
     next_ino: AtomicU64,
     mount_time: OffsetDateTime,
     config: SuperblockConfig,
+    redis_meta: Option<Arc<RedisMeta>>,
     client: OC,
     dir_handles: RwLock<HashMap<u64, Arc<DirHandle>>>,
     next_dir_handle_id: AtomicU64,
@@ -125,6 +129,7 @@ struct SuperblockInner<OC: ObjectClient + Send + Sync> {
 pub struct SuperblockConfig {
     pub cache_config: CacheConfig,
     pub s3_personality: S3Personality,
+    pub redis_meta: Option<RedisMetaConfig>,
 }
 
 /// A manager for automatically setting and removing the `PendingRename` write status on an inode.
@@ -233,6 +238,16 @@ impl<OC: ObjectClient + Send + Sync> Superblock<OC> {
             config.cache_config.negative_cache_size,
             config.cache_config.negative_cache_ttl,
         );
+        let redis_meta = config
+            .redis_meta
+            .clone()
+            .and_then(|redis_config| match RedisMeta::connect(redis_config) {
+                Ok(redis_meta) => Some(Arc::new(redis_meta)),
+                Err(error) => {
+                    warn!(?error, "failed to initialize Redis metadata source; falling back to S3");
+                    None
+                }
+            });
 
         let inner = SuperblockInner {
             s3_path: Arc::new(s3_path),
@@ -242,6 +257,7 @@ impl<OC: ObjectClient + Send + Sync> Superblock<OC> {
             next_ino: AtomicU64::new(2),
             mount_time,
             config,
+            redis_meta,
             cached_rename_support: RenameCache::new(),
             client,
             next_dir_handle_id: AtomicU64::new(1),
@@ -1516,6 +1532,14 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
         let object_key = &full_path[..(full_path.len() - 1)];
         let directory_prefix = &full_path[..];
 
+        if let Some(redis_meta) = &self.redis_meta {
+            let parent_key: String = self.full_key_for_inode(&parent).into();
+            if let Some(meta) = redis_meta.lookup(&parent_key, name.as_ref()).await {
+                trace!(parent = ?parent_ino, ?name, kind = ?meta.kind(), "lookup returned from Redis metadata");
+                return Ok(Some(self.remote_lookup_from_redis_meta(meta)));
+            }
+        }
+
         // We need to try two requests here, one to find an object with the given name, and one to
         // discover a possible shadowing (implicit) directory with the same name. There's a few
         // different cases we need to consider here:
@@ -1627,6 +1651,32 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
         } else {
             trace!(parent = ?parent_ino, ?name, "not found");
             Ok(None)
+        }
+    }
+
+    fn remote_lookup_from_redis_meta(&self, meta: RemoteMeta) -> RemoteLookup {
+        match meta {
+            RemoteMeta::File { size, etag } => {
+                let stat = InodeStat::for_file(
+                    size,
+                    self.mount_time,
+                    Some(etag),
+                    None,
+                    None,
+                    self.config.cache_config.file_ttl,
+                );
+                RemoteLookup {
+                    kind: InodeKind::File,
+                    stat,
+                }
+            }
+            RemoteMeta::Directory => {
+                let stat = InodeStat::for_directory(self.mount_time, self.config.cache_config.dir_ttl);
+                RemoteLookup {
+                    kind: InodeKind::Directory,
+                    stat,
+                }
+            }
         }
     }
 
@@ -2223,6 +2273,7 @@ mod tests {
             SuperblockConfig {
                 cache_config: CacheConfig::new(TimeToLive::Duration(ttl)),
                 s3_personality: S3Personality::Standard,
+                redis_meta: None,
             },
         );
 
@@ -2268,6 +2319,7 @@ mod tests {
             SuperblockConfig {
                 cache_config: CacheConfig::new(TimeToLive::Duration(ttl)),
                 s3_personality: S3Personality::Standard,
+                redis_meta: None,
             },
         );
 
@@ -2387,6 +2439,7 @@ mod tests {
             SuperblockConfig {
                 cache_config: CacheConfig::new(TimeToLive::Duration(std::time::Duration::from_secs(24 * 60 * 60))),
                 s3_personality: S3Personality::Standard,
+                redis_meta: None,
             },
         );
         (superblock, client)

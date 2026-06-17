@@ -44,11 +44,12 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 
+use super::redis_meta::{RedisMeta, RedisMetaEntry, RemoteMeta};
 use super::{InodeKindData, LookedUpInode, RemoteLookup, SuperblockInner};
 use crate::metablock::{InodeError, InodeKind, InodeNo, InodeStat};
 use crate::superblock::ValidName;
 use crate::sync::atomic::{AtomicI64, Ordering};
-use crate::sync::{AsyncMutex, Mutex};
+use crate::sync::{Arc, AsyncMutex, Mutex};
 use mountpoint_s3_client::ObjectClient;
 use mountpoint_s3_client::types::RestoreStatus;
 use time::OffsetDateTime;
@@ -105,10 +106,26 @@ impl ReaddirHandle {
             }
         };
 
+        let redis_meta = inner.redis_meta.clone();
+        let mount_time = inner.mount_time;
         let iter = if inner.config.s3_personality.is_list_ordered() {
-            ReaddirIter::ordered(&inner.s3_path.bucket, &full_path, page_size, local_entries.into())
+            ReaddirIter::ordered(
+                &inner.s3_path.bucket,
+                &full_path,
+                page_size,
+                local_entries.into(),
+                redis_meta,
+                mount_time,
+            )
         } else {
-            ReaddirIter::unordered(&inner.s3_path.bucket, &full_path, page_size, local_entries.into())
+            ReaddirIter::unordered(
+                &inner.s3_path.bucket,
+                &full_path,
+                page_size,
+                local_entries.into(),
+                redis_meta,
+                mount_time,
+            )
         };
 
         Ok(Self {
@@ -321,12 +338,40 @@ enum ReaddirIter {
 }
 
 impl ReaddirIter {
-    fn ordered(bucket: &str, full_path: &str, page_size: usize, local_entries: VecDeque<ReaddirEntry>) -> Self {
-        Self::Ordered(ordered::ReaddirIter::new(bucket, full_path, page_size, local_entries))
+    fn ordered(
+        bucket: &str,
+        full_path: &str,
+        page_size: usize,
+        local_entries: VecDeque<ReaddirEntry>,
+        redis_meta: Option<Arc<RedisMeta>>,
+        mount_time: OffsetDateTime,
+    ) -> Self {
+        Self::Ordered(ordered::ReaddirIter::new(
+            bucket,
+            full_path,
+            page_size,
+            local_entries,
+            redis_meta,
+            mount_time,
+        ))
     }
 
-    fn unordered(bucket: &str, full_path: &str, page_size: usize, local_entries: VecDeque<ReaddirEntry>) -> Self {
-        Self::Unordered(unordered::ReaddirIter::new(bucket, full_path, page_size, local_entries))
+    fn unordered(
+        bucket: &str,
+        full_path: &str,
+        page_size: usize,
+        local_entries: VecDeque<ReaddirEntry>,
+        redis_meta: Option<Arc<RedisMeta>>,
+        mount_time: OffsetDateTime,
+    ) -> Self {
+        Self::Unordered(unordered::ReaddirIter::new(
+            bucket,
+            full_path,
+            page_size,
+            local_entries,
+            redis_meta,
+            mount_time,
+        ))
     }
 
     async fn next(&mut self, client: &impl ObjectClient) -> Result<Option<ReaddirEntry>, InodeError> {
@@ -339,6 +384,8 @@ impl ReaddirIter {
 
 #[derive(Debug, PartialEq, Eq)]
 enum RemoteIterState {
+    /// Try Redis metadata before falling through to ListObjectsV2.
+    CheckRedis,
     /// Next ListObjects call should use this continuation token
     InProgress(Option<String>),
     /// No more ListObjects calls to make
@@ -362,27 +409,53 @@ struct RemoteIter {
     state: RemoteIterState,
     /// Does the S3 implementation return ordered results?
     ordered: bool,
+    redis_meta: Option<Arc<RedisMeta>>,
+    mount_time: OffsetDateTime,
 }
 
 impl RemoteIter {
-    fn new(bucket: &str, full_path: &str, page_size: usize, ordered: bool) -> Self {
+    fn new(
+        bucket: &str,
+        full_path: &str,
+        page_size: usize,
+        ordered: bool,
+        redis_meta: Option<Arc<RedisMeta>>,
+        mount_time: OffsetDateTime,
+    ) -> Self {
         Self {
             entries: VecDeque::new(),
             bucket: bucket.to_owned(),
             full_path: full_path.to_owned(),
             page_size,
-            state: RemoteIterState::InProgress(None),
+            state: RemoteIterState::CheckRedis,
             ordered,
+            redis_meta,
+            mount_time,
         }
     }
 
     async fn next(&mut self, client: &impl ObjectClient) -> Result<Option<ReaddirEntry>, InodeError> {
         if self.entries.is_empty() {
+            if self.state == RemoteIterState::CheckRedis {
+                self.state = RemoteIterState::InProgress(None);
+                if let Some(redis_meta) = &self.redis_meta
+                    && let Some(entries) = redis_meta.readdir(&self.full_path).await
+                {
+                    trace!(self=?self as *const _, prefix=?self.full_path, "remote iter returned from Redis metadata");
+                    self.state = RemoteIterState::Finished;
+                    self.load_redis_entries(entries);
+                }
+                if !self.entries.is_empty() {
+                    return Ok(self.entries.pop_front());
+                }
+            }
+
             let continuation_token = match &mut self.state {
                 RemoteIterState::Finished => {
                     trace!(self=?self as *const _, prefix=?self.full_path, "remote iter finished");
                     return Ok(None);
                 }
+                RemoteIterState::CheckRedis => unreachable!("Redis metadata is checked before ListObjectsV2"),
                 RemoteIterState::InProgress(token) => token.take(),
             };
 
@@ -440,6 +513,29 @@ impl RemoteIter {
 
         Ok(self.entries.pop_front())
     }
+
+    fn load_redis_entries(&mut self, entries: Vec<RedisMetaEntry>) {
+        let new_entries = entries.into_iter().map(|entry| match entry.meta {
+            RemoteMeta::Directory => ReaddirEntry::RemotePrefix { name: entry.name },
+            RemoteMeta::File { size, etag } => ReaddirEntry::RemoteObject {
+                full_key: format!("{}{}", self.full_path, entry.name),
+                name: entry.name,
+                size: size as u64,
+                last_modified: self.mount_time,
+                storage_class: None,
+                restore_status: None,
+                etag: etag.to_string(),
+            },
+        });
+
+        if self.ordered {
+            let mut new_entries = new_entries.collect::<Vec<_>>();
+            new_entries.sort();
+            self.entries.extend(new_entries);
+        } else {
+            self.entries.extend(new_entries);
+        }
+    }
 }
 
 /// Iterator implementation for S3 implementations that provide lexicographically ordered LIST.
@@ -466,9 +562,11 @@ mod ordered {
             full_path: &str,
             page_size: usize,
             local_entries: VecDeque<ReaddirEntry>,
+            redis_meta: Option<Arc<RedisMeta>>,
+            mount_time: OffsetDateTime,
         ) -> Self {
             Self {
-                remote: RemoteIter::new(bucket, full_path, page_size, true),
+                remote: RemoteIter::new(bucket, full_path, page_size, true, redis_meta, mount_time),
                 local: LocalIter::new(local_entries),
                 next_remote: None,
                 next_local: None,
@@ -573,6 +671,8 @@ mod unordered {
             full_path: &str,
             page_size: usize,
             local_entries: VecDeque<ReaddirEntry>,
+            redis_meta: Option<Arc<RedisMeta>>,
+            mount_time: OffsetDateTime,
         ) -> Self {
             let local_map = local_entries
                 .into_iter()
@@ -585,7 +685,7 @@ mod unordered {
                 .collect::<HashMap<_, _>>();
 
             Self {
-                remote: RemoteIter::new(bucket, full_path, page_size, false),
+                remote: RemoteIter::new(bucket, full_path, page_size, false, redis_meta, mount_time),
                 local: local_map,
                 local_iter: VecDeque::new(),
             }

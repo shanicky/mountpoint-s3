@@ -15,7 +15,7 @@ use mountpoint_s3_fs::logging::{LoggingConfig, prepare_log_file_name};
 use mountpoint_s3_fs::mem_limiter::{MINIMUM_MEM_LIMIT, effective_total_memory};
 use mountpoint_s3_fs::s3::config::{ClientConfig, PartConfig, TargetThroughputSetting};
 use mountpoint_s3_fs::s3::{Bucket, Prefix, S3Path, S3PathError, S3Personality};
-use mountpoint_s3_fs::{S3FilesystemConfig, autoconfigure, metrics};
+use mountpoint_s3_fs::{RedisMetaConfig, S3FilesystemConfig, autoconfigure, metrics};
 
 use crate::build_info;
 
@@ -339,6 +339,23 @@ Learn more in Mountpoint's configuration documentation (CONFIGURATION.md).\
 
     #[clap(
         long,
+        help = "Redis endpoint URL for read-only metadata lookup acceleration",
+        value_name = "URL",
+        help_heading = CACHING_OPTIONS_HEADER,
+    )]
+    pub redis_metadata_endpoint: Option<String>,
+
+    #[clap(
+        long,
+        help = "Timeout for Redis metadata lookups in milliseconds [default: 50]",
+        value_name = "MILLISECONDS",
+        value_parser = value_parser!(u64).range(1..),
+        help_heading = CACHING_OPTIONS_HEADER,
+    )]
+    pub redis_metadata_timeout_ms: Option<u64>,
+
+    #[clap(
+        long,
         help = "Maximum size of the cache directory in MiB [default: preserve 5% of available space]",
         value_name = "MiB",
         value_parser = value_parser!(u64),
@@ -589,6 +606,24 @@ impl CliArgs {
             cache_config = cache_config.with_negative_metadata_ttl(negative_cache_ttl);
         }
         cache_config
+    }
+
+    pub fn redis_meta_config(&self) -> Option<RedisMetaConfig> {
+        const ENDPOINT_ENV: &str = "MOUNTPOINT_REDIS_METADATA_ENDPOINT";
+        const TIMEOUT_ENV: &str = "MOUNTPOINT_REDIS_METADATA_TIMEOUT_MS";
+
+        let endpoint = self
+            .redis_metadata_endpoint
+            .clone()
+            .or_else(|| std::env::var(ENDPOINT_ENV).ok())
+            .filter(|endpoint| !endpoint.is_empty())?;
+
+        let timeout_ms = self
+            .redis_metadata_timeout_ms
+            .or_else(|| std::env::var(TIMEOUT_ENV).ok().and_then(|value| value.parse().ok()))
+            .unwrap_or(50);
+
+        Some(RedisMetaConfig::new(endpoint).with_timeout(Duration::from_millis(timeout_ms)))
     }
 
     fn cache_express_bucket_name(&self) -> Option<S3Path> {
