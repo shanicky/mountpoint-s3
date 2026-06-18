@@ -217,6 +217,7 @@ where
             SuperblockConfig {
                 cache_config: filesystem_config.cache_config.clone(),
                 s3_personality: filesystem_config.s3_personality,
+                no_implicit_dir_shadows: filesystem_config.no_implicit_dir_shadows,
             },
         ),
         filesystem_config,

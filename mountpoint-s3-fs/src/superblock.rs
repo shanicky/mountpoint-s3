@@ -125,6 +125,14 @@ struct SuperblockInner<OC: ObjectClient + Send + Sync> {
 pub struct SuperblockConfig {
     pub cache_config: CacheConfig,
     pub s3_personality: S3Personality,
+    /// When set, `lookup` issues a `HeadObject` first and only falls back to a
+    /// `ListObjectsV2` probe (to detect an implicit directory) when the object does not
+    /// exist. This removes the per-lookup `ListObjectsV2` from the common (file) path,
+    /// shifting the metadata bottleneck off the per-prefix `LIST` rate limit and onto the
+    /// higher `HEAD`/`GET` limit. Only correct when no name is simultaneously a file and a
+    /// directory (no implicit-directory shadowing), which holds for flat, filesystem-style
+    /// layouts such as checkpoint directories.
+    pub no_implicit_dir_shadows: bool,
 }
 
 /// A manager for automatically setting and removing the `PendingRename` write status on an inode.
@@ -1516,6 +1524,98 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
         let object_key = &full_path[..(full_path.len() - 1)];
         let directory_prefix = &full_path[..];
 
+        if self.config.no_implicit_dir_shadows {
+            // Optimized lookup for namespaces without implicit-directory shadowing: issue the
+            // HeadObject first and only probe for a shadowing directory (with ListObjectsV2)
+            // when the object does not exist. For flat, file-heavy directories this removes the
+            // ListObjectsV2 from the common (file) path, moving the bottleneck off the per-prefix
+            // LIST rate limit. This is only correct when no name is both a file and a directory;
+            // such a name would be resolved as a file here instead of being shadowed by the dir.
+            let head_object_params = HeadObjectParams::new();
+            match self
+                .client
+                .head_object(&self.s3_path.bucket, object_key, &head_object_params)
+                .await
+            {
+                Ok(HeadObjectResult {
+                    size,
+                    last_modified,
+                    restore_status,
+                    etag,
+                    storage_class,
+                    ..
+                }) => {
+                    let stat = InodeStat::for_file(
+                        size as usize,
+                        last_modified,
+                        Some(etag.into_inner().into_boxed_str()),
+                        storage_class.as_deref(),
+                        restore_status,
+                        self.config.cache_config.file_ttl,
+                    );
+                    trace!(parent = ?parent_ino, ?name, etag =? stat.etag, "found a regular file in S3 (head-first)");
+                    return Ok(Some(RemoteLookup {
+                        kind: InodeKind::File,
+                        stat,
+                    }));
+                }
+                // Not an object: it may still be an implicit directory, so fall through to the probe.
+                Err(ObjectClientError::ServiceError(HeadObjectError::NotFound)) => {}
+                Err(e) => {
+                    return Err(InodeError::client_error(
+                        e,
+                        "HeadObject failed",
+                        &self.s3_path.bucket,
+                        object_key,
+                    ));
+                }
+            }
+
+            let result = self
+                .client
+                .list_objects(&self.s3_path.bucket, None, "/", 1, directory_prefix)
+                .await
+                .map_err(|e| InodeError::client_error(e, "ListObjectsV2 failed", &self.s3_path.bucket, object_key))?;
+            let found_directory = result
+                .common_prefixes
+                .first()
+                .map(|prefix| prefix.starts_with(directory_prefix))
+                .unwrap_or(false)
+                || result
+                    .objects
+                    .first()
+                    .map(|object| object.key.starts_with(directory_prefix))
+                    .unwrap_or(false);
+            if found_directory {
+                // An explicit `dir/` marker object with content is a valid object whose key ends in
+                // `/`, so it is hidden and unavailable as a file. Mirror the default path's warning
+                // so this diagnostic isn't lost when the fast path is enabled.
+                if let Some(object) = result.objects.first() {
+                    if object.key == directory_prefix && object.size > 0 {
+                        warn!(
+                            "key {:?} is not a valid filename (ends in `/`); will be hidden and unavailable",
+                            directory_prefix
+                        );
+                    }
+                }
+                trace!(parent = ?parent_ino, ?name, "lookup ListObjects found a directory (head-first)");
+                let stat = InodeStat::for_directory(self.mount_time, self.config.cache_config.dir_ttl);
+                return Ok(Some(RemoteLookup {
+                    kind: InodeKind::Directory,
+                    stat,
+                }));
+            }
+            trace!(parent = ?parent_ino, ?name, "not found (head-first)");
+            return Ok(None);
+        }
+
+        // Default path (used when `no_implicit_dir_shadows` is disabled). Mutually exclusive with the
+        // head-first branch above: exactly one of the two runs per lookup, so the two ListObjectsV2
+        // calls in this function never both execute. Unlike the head-first path, this issues the
+        // HeadObject and the directory-probe ListObjectsV2 *concurrently* and must always do both,
+        // because a directory can shadow a same-named file and that can't be decided from the Head
+        // result alone (which is exactly the case the flag promises does not occur).
+        //
         // We need to try two requests here, one to find an object with the given name, and one to
         // discover a possible shadowing (implicit) directory with the same name. There's a few
         // different cases we need to consider here:
@@ -2183,6 +2283,100 @@ mod tests {
         }
     }
 
+    #[test_case(""; "unprefixed")]
+    #[test_case("test_prefix/"; "prefixed")]
+    #[tokio::test]
+    async fn test_lookup_no_implicit_dir_shadows(prefix: &str) {
+        let bucket = Bucket::new("test_bucket").unwrap();
+        let client = Arc::new(
+            MockClient::config()
+                .bucket(bucket.to_string())
+                .part_size(1024 * 1024)
+                .build(),
+        );
+
+        let keys = &[
+            format!("{prefix}file0.txt"),
+            format!("{prefix}file1.txt"),
+            format!("{prefix}sdir/file0.txt"),
+        ];
+        for key in keys {
+            client.add_object(key, MockObject::constant(0xaa, 30, ETag::for_tests()));
+        }
+        // An explicit `marker/` object whose key ends in `/` (size > 0): `marker` must resolve as a
+        // directory, and the head-first path's "hidden and unavailable" warning is exercised.
+        client.add_object(
+            &format!("{prefix}marker/"),
+            MockObject::constant(0xaa, 10, ETag::for_tests()),
+        );
+
+        let prefix = Prefix::new(prefix).expect("valid prefix");
+        let superblock = Superblock::new(
+            client.clone(),
+            S3Path::new(bucket, prefix),
+            SuperblockConfig {
+                no_implicit_dir_shadows: true,
+                ..Default::default()
+            },
+        );
+
+        // A file lookup issues exactly one HeadObject and no directory-probe ListObjectsV2.
+        let head_counter = client.new_counter(Operation::HeadObject);
+        let list_counter = client.new_counter(Operation::ListObjectsV2);
+        let file0 = superblock
+            .lookup(FUSE_ROOT_INODE, &OsString::from("file0.txt"))
+            .await
+            .expect("file should exist");
+        assert_eq!(file0.kind(), InodeKind::File);
+        assert_eq!(
+            head_counter.count(),
+            1,
+            "file lookup should issue exactly one HeadObject"
+        );
+        assert_eq!(list_counter.count(), 0, "file lookup should not issue ListObjectsV2");
+
+        // A directory lookup falls back to a single ListObjectsV2 probe after the HeadObject misses.
+        let head_counter = client.new_counter(Operation::HeadObject);
+        let list_counter = client.new_counter(Operation::ListObjectsV2);
+        let sdir = superblock
+            .lookup(FUSE_ROOT_INODE, &OsString::from("sdir"))
+            .await
+            .expect("directory should exist");
+        assert_eq!(sdir.kind(), InodeKind::Directory);
+        assert_eq!(
+            head_counter.count(),
+            1,
+            "directory lookup should issue a HeadObject first"
+        );
+        assert_eq!(
+            list_counter.count(),
+            1,
+            "directory lookup should fall back to one ListObjectsV2"
+        );
+
+        // An explicit `dir/` marker object resolves as a directory in head-first mode: the
+        // HeadObject misses and the ListObjectsV2 probe finds the marker.
+        let head_counter = client.new_counter(Operation::HeadObject);
+        let list_counter = client.new_counter(Operation::ListObjectsV2);
+        let marker = superblock
+            .lookup(FUSE_ROOT_INODE, &OsString::from("marker"))
+            .await
+            .expect("marker should resolve as a directory");
+        assert_eq!(marker.kind(), InodeKind::Directory);
+        assert_eq!(head_counter.count(), 1, "marker lookup should issue a HeadObject first");
+        assert_eq!(
+            list_counter.count(),
+            1,
+            "marker lookup should fall back to one ListObjectsV2"
+        );
+
+        // A name that is neither a file nor a directory is not found.
+        superblock
+            .lookup(FUSE_ROOT_INODE, &OsString::from("does-not-exist"))
+            .await
+            .expect_err("missing name should not be found");
+    }
+
     #[test_case(true; "cached")]
     #[test_case(false; "not cached")]
     #[tokio::test]
@@ -2223,6 +2417,7 @@ mod tests {
             SuperblockConfig {
                 cache_config: CacheConfig::new(TimeToLive::Duration(ttl)),
                 s3_personality: S3Personality::Standard,
+                ..Default::default()
             },
         );
 
@@ -2268,6 +2463,7 @@ mod tests {
             SuperblockConfig {
                 cache_config: CacheConfig::new(TimeToLive::Duration(ttl)),
                 s3_personality: S3Personality::Standard,
+                ..Default::default()
             },
         );
 
@@ -2387,6 +2583,7 @@ mod tests {
             SuperblockConfig {
                 cache_config: CacheConfig::new(TimeToLive::Duration(std::time::Duration::from_secs(24 * 60 * 60))),
                 s3_personality: S3Personality::Standard,
+                ..Default::default()
             },
         );
         (superblock, client)

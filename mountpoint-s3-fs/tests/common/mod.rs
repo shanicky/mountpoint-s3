@@ -75,6 +75,7 @@ where
         SuperblockConfig {
             cache_config: config.cache_config.clone(),
             s3_personality: config.s3_personality,
+            no_implicit_dir_shadows: config.no_implicit_dir_shadows,
         },
     );
     S3Filesystem::new(client, prefetcher_builder, pool, runtime, superblock, config)

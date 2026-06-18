@@ -35,6 +35,11 @@ pub struct S3FilesystemConfig {
     pub storage_class: Option<String>,
     /// S3 personality (for different S3 semantics)
     pub s3_personality: S3Personality,
+    /// Optimize `lookup` for namespaces without implicit-directory shadowing: issue
+    /// `HeadObject` first and only probe with `ListObjectsV2` when the object is absent.
+    /// Removes the per-lookup `ListObjectsV2` for files. Only correct when no name is both a
+    /// file and a directory. See `SuperblockConfig::no_implicit_dir_shadows`.
+    pub no_implicit_dir_shadows: bool,
     /// Server side encryption configuration to be used when creating new S3 object
     pub server_side_encryption: ServerSideEncryption,
     /// Use additional checksums for uploads
@@ -67,6 +72,7 @@ impl Default for S3FilesystemConfig {
             allow_rename: true,
             storage_class: None,
             s3_personality: S3Personality::default(),
+            no_implicit_dir_shadows: false,
             server_side_encryption: Default::default(),
             use_upload_checksums: true,
             mem_limit: MINIMUM_MEM_LIMIT,

@@ -377,6 +377,13 @@ Learn more in Mountpoint's configuration documentation (CONFIGURATION.md).\
 
     #[clap(
         long,
+        help = "Assume no name in the bucket is both a file and a directory, so a file lookup can skip the directory-probe ListObjectsV2 and issue only a HeadObject. Reduces LIST requests for flat directories. Do not use if implicit directory shadowing may occur.",
+        help_heading = ADVANCED_OPTIONS_HEADER,
+    )]
+    pub no_implicit_directory_shadows: bool,
+
+    #[clap(
+        long,
         help = "Server-side encryption algorithm to use when uploading new objects",
         help_heading = BUCKET_OPTIONS_HEADER,
         value_parser = clap::builder::PossibleValuesParser::new(["aws:kms", "aws:kms:dsse", "AES256"]))]
@@ -534,6 +541,7 @@ impl CliArgs {
         filesystem_config.allow_overwrite = self.allow_overwrite;
         filesystem_config.incremental_upload = self.incremental_upload;
         filesystem_config.s3_personality = s3_personality;
+        filesystem_config.no_implicit_dir_shadows = self.no_implicit_directory_shadows;
         filesystem_config.server_side_encryption = sse;
         filesystem_config.cache_config = self.cache_config();
         filesystem_config.mem_limit = self.mem_limit();
