@@ -1,0 +1,36 @@
+{
+  "bucket": "contract-bucket",
+  "prefix": "ckpt/",
+  "objects": [
+    {
+      "key": "ckpt/file.bin",
+      "etag": "\"etag-file\"",
+      "size": 42
+    },
+    {
+      "key": "ckpt/dir/nested.bin",
+      "etag": "\"etag-nested|pipe\"",
+      "size": 7
+    },
+    {
+      "key": "ckpt/empty/",
+      "etag": "\"etag-empty-dir\"",
+      "size": 0
+    }
+  ],
+  "hashes": {
+    "contract-bucket/ckpt/": {
+      "child/file.bin": "F|42|\"etag-file\"",
+      "child/dir": "D",
+      "child/empty": "D",
+      "complete": "3"
+    },
+    "contract-bucket/ckpt/dir/": {
+      "child/nested.bin": "F|7|\"etag-nested|pipe\"",
+      "complete": "1"
+    },
+    "contract-bucket/ckpt/empty/": {
+      "complete": "0"
+    }
+  }
+}

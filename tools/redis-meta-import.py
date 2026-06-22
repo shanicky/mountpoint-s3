@@ -6,18 +6,19 @@ This mirrors the schema documented in
 served from Redis instead of S3 HeadObject + ListObjectsV2.
 
 Schema (one Redis HASH per directory):
-  KEY   = the directory's FULL S3 key, i.e. "<mount-prefix><dir-path>/"
-          (includes the mount prefix, always ends with "/").
-  FIELD = the immediate child name (no "/").
-  VALUE = "F\x1f<etag>\x1f<size>" for a file, or "D" for a subdirectory,
-          where \x1f is the ASCII unit separator (0x1F).
+  KEY   = "<bucket>/<mount-prefix><dir-path>/"
+  FIELD = "child/<immediate-child-name>" for an entry, plus "complete" as the
+          completeness marker.
+  VALUE = "F|<size>|<etag>" for a file, "D" for a subdirectory, or
+          "<child_count>" for "complete".
 
 The etag is stored VERBATIM as S3 returns it, INCLUDING the surrounding double
 quotes -- mountpoint pins reads with `if_match`, so a wrong etag => ESTALE.
 boto3's ListObjectsV2 already returns the quoted form, so we store it as-is.
 
-Mountpoint treats this as a read-only cache and falls back to S3 on any miss, so
-this importer only ever needs to ADD entries; it never has to be perfectly live.
+Mountpoint treats Redis as read-only and falls back to S3 on any miss. It only
+trusts a directory hash after "complete" is present and matches the child count,
+so this importer writes that marker last.
 
 Usage:
   pip install boto3 redis
@@ -26,15 +27,29 @@ Usage:
 
 Notes:
 - --prefix MUST be the same prefix you pass to `mount-s3 --prefix` and MUST end
-  with "/". It becomes the mount root; its HASH key is the prefix itself.
-- --replace first deletes existing HASHes under the prefix (SCAN MATCH) so stale
-  entries don't linger. Omit it to only add/overwrite.
+  with "/". It becomes the mount root; its HASH key is "<bucket>/<prefix>".
+- --replace deletes existing HASHes under the bucket/prefix before loading so
+  stale entries don't linger. Omit it to only add/overwrite; stale extra fields
+  are safe, but mountpoint will see the count mismatch and fall back to S3.
 """
 
 import argparse
 import sys
 
-US = "\x1f"  # field separator, must match FIELD_SEPARATOR in redis_meta.rs
+CHILD_FIELD_PREFIX = "child/"
+COMPLETE_FIELD = "complete"
+
+
+def redis_key(bucket, dir_key):
+    return f"{bucket}/{dir_key}"
+
+
+def child_field(name):
+    return f"{CHILD_FIELD_PREFIX}{name}"
+
+
+def redis_glob_escape(value):
+    return "".join("\\" + c if c in "\\*?[]" else c for c in value)
 
 
 def iter_objects(s3, bucket, prefix):
@@ -45,9 +60,9 @@ def iter_objects(s3, bucket, prefix):
 
 
 def build_hashes(prefix, objects):
-    """Return {dir_full_key: {child_name: value}} covering every directory level
+    """Return {dir_full_key: {child_field: value}} covering every directory level
     from the mount-prefix root down to each object."""
-    hashes = {}
+    hashes = {prefix: {}}
 
     def ensure(d):
         return hashes.setdefault(d, {})
@@ -66,12 +81,13 @@ def build_hashes(prefix, objects):
         # walk directories: parent of each path segment
         cur = prefix
         for seg in parts[:-1]:
-            ensure(cur)[seg] = "D"
+            ensure(cur)[child_field(seg)] = "D"
             cur = cur + seg + "/"
         leaf = parts[-1]
         if leaf == "":  # path ended with "/", already handled as a dir
+            ensure(cur)
             continue
-        ensure(cur)[leaf] = f"F{US}{etag}{US}{size}"
+        ensure(cur)[child_field(leaf)] = f"F|{size}|{etag}"
     return hashes
 
 
@@ -82,7 +98,7 @@ def main():
     ap.add_argument("--redis-url", required=True, help="redis://host:port[/db]")
     ap.add_argument("--region", default=None)
     ap.add_argument("--replace", action="store_true",
-                    help="DEL existing HASHes under the prefix before loading")
+                    help="DEL existing HASHes under the bucket/prefix before loading")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -101,7 +117,8 @@ def main():
 
     if args.dry_run:
         for d in sorted(hashes)[:20]:
-            print(f"  HASH {d!r}: {len(hashes[d])} fields  e.g. {next(iter(hashes[d].items()))!r}")
+            sample = next(iter(hashes[d].items()), None)
+            print(f"  HASH {redis_key(args.bucket, d)!r}: {len(hashes[d])} fields  e.g. {sample!r}")
         if n_dirs > 20:
             print(f"  ... and {n_dirs - 20} more")
         return
@@ -109,8 +126,9 @@ def main():
     r = redis.Redis.from_url(args.redis_url)
     if args.replace:
         cursor, deleted = 0, 0
+        pattern = redis_glob_escape(redis_key(args.bucket, args.prefix)) + "*"
         while True:
-            cursor, keys = r.scan(cursor, match=f"{args.prefix}*", count=1000)
+            cursor, keys = r.scan(cursor, match=pattern, count=1000)
             # only delete keys that are HASHes we manage (full dir keys)
             for k in keys:
                 if r.type(k) == b"hash":
@@ -121,8 +139,22 @@ def main():
         print(f"replace: deleted {deleted} existing HASHes")
 
     pipe = r.pipeline(transaction=False)
+    for d in hashes:
+        pipe.hdel(redis_key(args.bucket, d), COMPLETE_FIELD)
+    pipe.execute()
+
+    pipe = r.pipeline(transaction=False)
+    wrote_fields = False
     for d, fields in hashes.items():
-        pipe.hset(d, mapping=fields)
+        if fields:
+            pipe.hset(redis_key(args.bucket, d), mapping=fields)
+            wrote_fields = True
+    if wrote_fields:
+        pipe.execute()
+
+    pipe = r.pipeline(transaction=False)
+    for d, fields in hashes.items():
+        pipe.hset(redis_key(args.bucket, d), COMPLETE_FIELD, len(fields))
     pipe.execute()
     print(f"loaded {n_entries} entries into {n_dirs} HASHes")
 

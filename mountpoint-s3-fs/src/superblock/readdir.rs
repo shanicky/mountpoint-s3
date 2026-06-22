@@ -44,7 +44,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 
-use super::redis_meta::{RedisMeta, RedisMetaEntry, RemoteMeta};
+use super::redis_meta::{RedisMetaEntry, RedisMetaSource, RemoteMeta};
 use super::{InodeKindData, LookedUpInode, RemoteLookup, SuperblockInner};
 use crate::metablock::{InodeError, InodeKind, InodeNo, InodeStat};
 use crate::superblock::ValidName;
@@ -107,6 +107,8 @@ impl ReaddirHandle {
         };
 
         let redis_meta = inner.redis_meta.clone();
+        // Redis has no per-object last-modified time, so Redis-sourced entries report the mount
+        // time as their mtime (matching the lookup path's InodeStat construction).
         let mount_time = inner.mount_time;
         let iter = if inner.config.s3_personality.is_list_ordered() {
             ReaddirIter::ordered(
@@ -343,7 +345,7 @@ impl ReaddirIter {
         full_path: &str,
         page_size: usize,
         local_entries: VecDeque<ReaddirEntry>,
-        redis_meta: Option<Arc<RedisMeta>>,
+        redis_meta: Option<Arc<RedisMetaSource>>,
         mount_time: OffsetDateTime,
     ) -> Self {
         Self::Ordered(ordered::ReaddirIter::new(
@@ -361,7 +363,7 @@ impl ReaddirIter {
         full_path: &str,
         page_size: usize,
         local_entries: VecDeque<ReaddirEntry>,
-        redis_meta: Option<Arc<RedisMeta>>,
+        redis_meta: Option<Arc<RedisMetaSource>>,
         mount_time: OffsetDateTime,
     ) -> Self {
         Self::Unordered(unordered::ReaddirIter::new(
@@ -409,7 +411,7 @@ struct RemoteIter {
     state: RemoteIterState,
     /// Does the S3 implementation return ordered results?
     ordered: bool,
-    redis_meta: Option<Arc<RedisMeta>>,
+    redis_meta: Option<Arc<RedisMetaSource>>,
     mount_time: OffsetDateTime,
 }
 
@@ -419,7 +421,7 @@ impl RemoteIter {
         full_path: &str,
         page_size: usize,
         ordered: bool,
-        redis_meta: Option<Arc<RedisMeta>>,
+        redis_meta: Option<Arc<RedisMetaSource>>,
         mount_time: OffsetDateTime,
     ) -> Self {
         Self {
@@ -562,7 +564,7 @@ mod ordered {
             full_path: &str,
             page_size: usize,
             local_entries: VecDeque<ReaddirEntry>,
-            redis_meta: Option<Arc<RedisMeta>>,
+            redis_meta: Option<Arc<RedisMetaSource>>,
             mount_time: OffsetDateTime,
         ) -> Self {
             Self {
@@ -671,7 +673,7 @@ mod unordered {
             full_path: &str,
             page_size: usize,
             local_entries: VecDeque<ReaddirEntry>,
-            redis_meta: Option<Arc<RedisMeta>>,
+            redis_meta: Option<Arc<RedisMetaSource>>,
             mount_time: OffsetDateTime,
         ) -> Self {
             let local_map = local_entries

@@ -620,7 +620,12 @@ impl CliArgs {
 
         let timeout_ms = self
             .redis_metadata_timeout_ms
-            .or_else(|| std::env::var(TIMEOUT_ENV).ok().and_then(|value| value.parse().ok()))
+            .or_else(|| {
+                std::env::var(TIMEOUT_ENV)
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .filter(|timeout_ms| *timeout_ms > 0)
+            })
             .unwrap_or(50);
 
         Some(RedisMetaConfig::new(endpoint).with_timeout(Duration::from_millis(timeout_ms)))
@@ -982,5 +987,38 @@ mod tests {
         assert!(cli_args.infer_content_type);
         let filesystem_config = cli_args.filesystem_config(ServerSideEncryption::default(), S3Personality::Standard);
         assert_eq!(filesystem_config.content_type_detection, ContentTypeDetection::Auto);
+    }
+
+    #[test]
+    fn parse_redis_metadata_config() {
+        let cli_args = CliArgs::try_parse_from([
+            "mount-s3",
+            "bucket",
+            "test/location",
+            "--redis-metadata-endpoint",
+            "redis://127.0.0.1:6379",
+            "--redis-metadata-timeout-ms",
+            "25",
+        ])
+        .expect("Redis metadata flags should parse");
+
+        let redis_meta = cli_args.redis_meta_config().expect("Redis metadata should be enabled");
+        assert_eq!(redis_meta.endpoint, "redis://127.0.0.1:6379");
+        assert_eq!(redis_meta.timeout, Duration::from_millis(25));
+    }
+
+    #[test]
+    fn reject_zero_redis_metadata_timeout() {
+        let result = CliArgs::try_parse_from([
+            "mount-s3",
+            "bucket",
+            "test/location",
+            "--redis-metadata-endpoint",
+            "redis://127.0.0.1:6379",
+            "--redis-metadata-timeout-ms",
+            "0",
+        ]);
+
+        result.expect_err("zero Redis metadata timeout should be rejected");
     }
 }

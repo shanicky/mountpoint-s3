@@ -62,7 +62,9 @@ pub use readdir::ReaddirHandle;
 use readdir::{DirHandle, DirectoryEntryReaddir};
 mod redis_meta;
 pub use redis_meta::RedisMetaConfig;
-use redis_meta::{RedisMeta, RemoteMeta};
+#[cfg(test)]
+use redis_meta::RedisMetaEntry;
+use redis_meta::{RedisMeta, RedisMetaSource, RemoteMeta};
 
 /// Superblock is the root object of the file system
 #[derive(Debug)]
@@ -118,7 +120,7 @@ struct SuperblockInner<OC: ObjectClient + Send + Sync> {
     next_ino: AtomicU64,
     mount_time: OffsetDateTime,
     config: SuperblockConfig,
-    redis_meta: Option<Arc<RedisMeta>>,
+    redis_meta: Option<Arc<RedisMetaSource>>,
     client: OC,
     dir_handles: RwLock<HashMap<u64, Arc<DirHandle>>>,
     next_dir_handle_id: AtomicU64,
@@ -238,16 +240,15 @@ impl<OC: ObjectClient + Send + Sync> Superblock<OC> {
             config.cache_config.negative_cache_size,
             config.cache_config.negative_cache_ttl,
         );
-        let redis_meta = config
-            .redis_meta
-            .clone()
-            .and_then(|redis_config| match RedisMeta::connect(redis_config) {
-                Ok(redis_meta) => Some(Arc::new(redis_meta)),
+        let redis_meta = config.redis_meta.clone().and_then(|redis_config| {
+            match RedisMeta::connect(redis_config, s3_path.bucket.as_str()) {
+                Ok(redis_meta) => Some(Arc::new(RedisMetaSource::Live(redis_meta))),
                 Err(error) => {
                     warn!(?error, "failed to initialize Redis metadata source; falling back to S3");
                     None
                 }
-            });
+            }
+        });
 
         let inner = SuperblockInner {
             s3_path: Arc::new(s3_path),
@@ -1533,8 +1534,10 @@ impl<OC: ObjectClient + Send + Sync> SuperblockInner<OC> {
         let directory_prefix = &full_path[..];
 
         if let Some(redis_meta) = &self.redis_meta {
-            let parent_key: String = self.full_key_for_inode(&parent).into();
-            if let Some(meta) = redis_meta.lookup(&parent_key, name.as_ref()).await {
+            // Redis keys each directory's metadata by that directory's full S3 key; for a lookup
+            // the directory is `parent` and `name` is the child being resolved inside it.
+            let parent_full_key: String = self.full_key_for_inode(&parent).into();
+            if let Some(meta) = redis_meta.lookup(&parent_full_key, name.as_ref()).await {
                 trace!(parent = ?parent_ino, ?name, kind = ?meta.kind(), "lookup returned from Redis metadata");
                 return Ok(Some(self.remote_lookup_from_redis_meta(meta)));
             }
@@ -2443,6 +2446,105 @@ mod tests {
             },
         );
         (superblock, client)
+    }
+
+    fn install_test_redis_meta(
+        superblock: &mut Superblock<Arc<MockClient>>,
+        lookups: HashMap<(String, String), RemoteMeta>,
+        readdirs: HashMap<String, Vec<RedisMetaEntry>>,
+    ) {
+        Arc::get_mut(&mut superblock.inner).unwrap().redis_meta =
+            Some(Arc::new(RedisMetaSource::for_tests(lookups, readdirs)));
+    }
+
+    #[tokio::test]
+    async fn test_lookup_redis_hit_skips_s3() {
+        let (mut superblock, client) = setup_test_superblock();
+        let head_object_counter = client.new_counter(Operation::HeadObject);
+        let list_objects_counter = client.new_counter(Operation::ListObjectsV2);
+
+        let mut lookups = HashMap::new();
+        lookups.insert(
+            ("prefix/".to_owned(), "redis-file".to_owned()),
+            RemoteMeta::File {
+                size: 42,
+                etag: "\"redis-etag\"".into(),
+            },
+        );
+        install_test_redis_meta(&mut superblock, lookups, HashMap::new());
+
+        let lookup = superblock
+            .lookup(FUSE_ROOT_INODE, OsStr::new("redis-file"))
+            .await
+            .expect("Redis metadata should satisfy lookup");
+
+        assert_eq!(lookup.kind(), InodeKind::File);
+        assert_eq!(lookup.stat().size, 42);
+        assert_eq!(lookup.stat().etag.as_deref(), Some("\"redis-etag\""));
+        assert_eq!(head_object_counter.count(), 0);
+        assert_eq!(list_objects_counter.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_redis_miss_falls_back_to_s3() {
+        let (mut superblock, client) = setup_test_superblock();
+        client.add_object("prefix/s3-file", MockObject::constant(0xaa, 30, ETag::for_tests()));
+        let head_object_counter = client.new_counter(Operation::HeadObject);
+        let list_objects_counter = client.new_counter(Operation::ListObjectsV2);
+        install_test_redis_meta(&mut superblock, HashMap::new(), HashMap::new());
+
+        let lookup = superblock
+            .lookup(FUSE_ROOT_INODE, OsStr::new("s3-file"))
+            .await
+            .expect("S3 fallback should satisfy lookup");
+
+        assert_eq!(lookup.kind(), InodeKind::File);
+        assert_eq!(lookup.stat().size, 30);
+        assert!(head_object_counter.count() > 0);
+        assert!(list_objects_counter.count() > 0);
+    }
+
+    #[tokio::test]
+    async fn test_readdir_redis_hit_skips_s3() {
+        let (mut superblock, client) = setup_test_superblock();
+        let list_objects_counter = client.new_counter(Operation::ListObjectsV2);
+
+        let mut readdirs = HashMap::new();
+        readdirs.insert(
+            "prefix/".to_owned(),
+            vec![
+                RedisMetaEntry {
+                    name: "redis-file".to_owned(),
+                    meta: RemoteMeta::File {
+                        size: 42,
+                        etag: "\"redis-etag\"".into(),
+                    },
+                },
+                RedisMetaEntry {
+                    name: "redis-dir".to_owned(),
+                    meta: RemoteMeta::Directory,
+                },
+            ],
+        );
+        install_test_redis_meta(&mut superblock, HashMap::new(), readdirs);
+
+        let entries = collect_dir_entries(&superblock, FUSE_ROOT_INODE, true, 100).await;
+
+        assert_eq!(entries, vec![OsString::from("redis-dir"), OsString::from("redis-file")]);
+        assert_eq!(list_objects_counter.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_readdir_redis_miss_falls_back_to_s3() {
+        let (mut superblock, client) = setup_test_superblock();
+        client.add_object("prefix/s3-file", MockObject::constant(0xaa, 30, ETag::for_tests()));
+        let list_objects_counter = client.new_counter(Operation::ListObjectsV2);
+        install_test_redis_meta(&mut superblock, HashMap::new(), HashMap::new());
+
+        let entries = collect_dir_entries(&superblock, FUSE_ROOT_INODE, true, 100).await;
+
+        assert_eq!(entries, vec![OsString::from("s3-file")]);
+        assert!(list_objects_counter.count() > 0);
     }
 
     fn create_test_inode(
